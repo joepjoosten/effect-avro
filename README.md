@@ -14,6 +14,14 @@ This repository publishes five packages under the `@effect-avro` npm scope:
 
 The packages target Effect v4. The workspace tests against `effect@4.2.1`.
 
+## Guides
+
+- [Choose the wire format and understand runtime validation](./docs/compatibility.md)
+- [Map Effect types, optional fields and unions](./docs/schema-mapping.md)
+- [Read older messages and evolve a registered schema](./docs/schema-evolution.md)
+- [Set decode limits for data and containers](./docs/decoding-limits.md)
+- [Run interoperability tests and benchmarks](./docs/interoperability.md)
+
 ## Install
 
 Use `@effect-avro/schema` when you want Effect Schema integration:
@@ -151,4 +159,4 @@ GitHub Actions mirrors the local flow:
 
 ## Publishing
 
-The first release is version `0.0.1`. Publishing requires an npm automation token stored as the GitHub repository secret `NPM_TOKEN`. The optional repository variable `PKG_PR_NEW_ENABLED=true` enables snapshot publishing for pull requests after the `pkg-pr-new` GitHub App is installed.
+Publishing requires an npm automation token stored as the GitHub repository secret `NPM_TOKEN`. The optional repository variable `PKG_PR_NEW_ENABLED=true` enables snapshot publishing for pull requests after the `pkg-pr-new` GitHub App is installed.

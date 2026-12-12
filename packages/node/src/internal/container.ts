@@ -125,24 +125,50 @@ export const readMetadata = (reader: BinaryReader): Record<string, Buffer> => {
     }
     const actualCount = count < 0 ? -count : count
     countMetadata(actualCount)
-    if (count < 0) {
-      reader.readLong()
-    }
+    const end = count < 0
+      ? metadataBlockEnd(reader.readLong(), reader.offset, reader.budget.limits.maxBytes)
+      : undefined
     for (let index = 0; index < actualCount; index++) {
       setOwn(out, reader.readString(), reader.readBytes())
     }
+    if (end !== undefined && reader.offset !== end) throw avroContainerError("Metadata block size mismatch")
   }
 }
 
-export const parseSchema = (text: string): Avro.AvroSchema => {
+export const metadataBlockEnd = (size: number, position: number, maxBytes: number): number => {
+  if (size < 0 || size > maxBytes - position) throw avroContainerError("Invalid metadata block size")
+  return position + size
+}
+
+const utf8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
+
+export const metadataText = (bytes: Buffer): string => {
   try {
-    return JSON.parse(text) as Avro.AvroSchema
+    return utf8.decode(bytes)
+  } catch (cause) {
+    throw avroContainerError("Invalid UTF-8 in Avro container metadata", cause)
+  }
+}
+
+export const parseMetadata = (metadata: Record<string, Buffer>) => {
+  const schema = metadata[schemaMetadataKey]
+  if (schema === undefined) throw avroContainerError("Avro object container is missing avro.schema metadata")
+  const codec = metadata[codecMetadataKey]
+  return {
+    schema: parseSchema(metadataText(schema)),
+    codec: codec === undefined ? "null" as const : parseCodec(metadataText(codec))
+  }
+}
+
+const parseSchema = (text: string): Avro.AvroSchema => {
+  try {
+    return Schema.decodeUnknownSync(Avro.AvroSchema)(JSON.parse(text))
   } catch (error) {
     throw avroContainerError(`Unable to parse Avro object container schema: ${message(error)}`, error)
   }
 }
 
-export const parseCodec = (codec: string): ContainerCodec => {
+const parseCodec = (codec: string): ContainerCodec => {
   if (codec === "null" || codec === "deflate") {
     return codec
   }
@@ -229,7 +255,7 @@ export class BinaryReader {
   }
 
   readString(): string {
-    return this.readBytes().toString("utf8")
+    return metadataText(this.readBytes())
   }
 
   readFixed(size: number): Buffer {

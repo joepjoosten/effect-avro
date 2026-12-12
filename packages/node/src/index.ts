@@ -7,16 +7,13 @@ import {
   AvroContainerError,
   avroContainerError,
   BinaryReader,
-  codecMetadataKey,
   type ContainerCodec,
   countCollectionItems,
   decodeBlock,
   magic,
   makeContainerWriter,
-  parseCodec,
-  parseSchema,
+  parseMetadata,
   readMetadata,
-  schemaMetadataKey,
   syncMarkerSize
 } from "./internal/container.js"
 import { type ContainerHeader, decodeContainerEvents } from "./stream.js"
@@ -105,6 +102,7 @@ export class AvroNode extends Context.Service<AvroNode, AvroNodeService>()(
   )
 }
 
+/** Encode a complete object container in memory. Use encodeContainerIterable for incremental output. */
 export const encodeContainer = <A>(
   schema: Avro.AvroSchema,
   values: Iterable<A>,
@@ -117,6 +115,7 @@ export const encodeContainer = <A>(
   return Buffer.concat(chunks)
 }
 
+/** Read all blocks using the embedded writer schema and one shared decode budget. A is a caller-supplied type. */
 export const decodeContainer = <A = unknown>(
   input: Buffer | Uint8Array,
   options?: Avro.ParseOptions
@@ -129,12 +128,7 @@ export const decodeContainer = <A = unknown>(
     throw avroContainerError("Invalid Avro object container magic header")
   }
   const metadata = readMetadata(reader)
-  const schemaText = metadata[schemaMetadataKey]?.toString("utf8")
-  if (schemaText === undefined) {
-    throw avroContainerError("Avro object container is missing avro.schema metadata")
-  }
-  const schema = parseSchema(schemaText)
-  const codec = parseCodec(metadata[codecMetadataKey]?.toString("utf8") ?? "null")
+  const { schema, codec } = parseMetadata(metadata)
   const syncMarker = reader.readFixed(syncMarkerSize)
   const type = Avro.parse<A>(schema, options)
   const values: Array<A> = []
@@ -177,6 +171,7 @@ export const decodeContainer = <A = unknown>(
   }
 }
 
+/** Write a complete container through the current Effect filesystem. */
 export const writeContainerFile: <A>(
   path: string,
   schema: Avro.AvroSchema,
@@ -198,12 +193,14 @@ const readContainerFileWithFileSystem = Effect.fnUntraced(
   }
 )
 
+/** Read a complete file through the current Effect filesystem and decode its embedded schema. */
 export const readContainerFile: <A = unknown>(
   path: string,
   options?: Avro.ParseOptions
 ) => Effect.Effect<ContainerFile<A>, AvroContainerError | PlatformError.PlatformError, FileSystem.FileSystem> =
   readContainerFileWithFileSystem
 
+/** Collect all records from a chunked input. Use decodeContainerRecords for bounded consumption. */
 export const readContainerIterable = <A = unknown>(
   input: AsyncIterable<Buffer | Uint8Array>,
   options?: Avro.ParseOptions
@@ -237,6 +234,7 @@ const readContainerFileFrom = (fs: FileSystem.FileSystem) =>
     })
   })
 
+/** Bind file operations to the supplied filesystem for use without an Effect layer. */
 export const makeAvroNode = (fs: FileSystem.FileSystem): AvroNodeService => ({
   writeContainerFile: Effect.fnUntraced(function*(path, schema, values, options) {
     const bytes = yield* Effect.try({
