@@ -1,4 +1,4 @@
-import { Effect, Schema } from "effect"
+import { Effect, Equal, Schema } from "effect"
 
 export const AvroPrimitive = Schema.Literals([
   "null",
@@ -254,8 +254,8 @@ export class DecodeBudget {
     this.depth--
   }
 
-  collection(count: number): void {
-    if (!Number.isSafeInteger(count) || count < 0 || count > this.limits.maxCollectionItems) {
+  collection(count: number, previous = 0): void {
+    if (!Number.isSafeInteger(count) || count < 0 || count > this.limits.maxCollectionItems - previous) {
       throw avroError("Avro decode maxCollectionItems exceeded")
     }
     if (count > this.limits.maxValues - this.values) throw avroError("Avro decode maxValues exceeded")
@@ -273,7 +273,9 @@ export const ParseOptions = Schema.Struct({
   limits: Schema.optionalKey(DecodeLimits),
   namespace: Schema.optionalKey(Schema.String),
   definitions: Schema.optionalKey(Schema.Array(AvroSchema)),
-  restoreTags: Schema.optionalKey(Schema.Boolean)
+  restoreTags: Schema.optionalKey(Schema.Boolean),
+  /** Match complete Effect records and normalize optional fields in the selected branch. */
+  effectRecords: Schema.optionalKey(Schema.Boolean)
 })
 export type ParseOptions = typeof ParseOptions.Type
 
@@ -299,6 +301,7 @@ type Node =
     readonly _tag: "record"
     readonly schema: AvroRecordSchema
     readonly name: string
+    readonly effectKeys?: ReadonlySet<string>
     fields: ReadonlyArray<FieldNode>
   }
   | { readonly _tag: "union"; readonly schema: AvroUnionSchema; readonly branches: ReadonlyArray<Node> }
@@ -309,11 +312,15 @@ type FieldNode = {
   readonly node: Node
   readonly defaultValue: unknown
   readonly hasDefault: boolean
+  readonly omitNull: boolean
+  readonly undefinedAsNull: boolean
 }
 
 type Registry = {
+  readonly effectRecords: boolean
   readonly nodes: Map<string, Node>
   readonly aliases: Map<string, string>
+  readonly unions: Array<ReadonlyArray<Node>>
 }
 
 const primitiveNames = new Set<AvroPrimitive>([
@@ -329,11 +336,16 @@ const primitiveNames = new Set<AvroPrimitive>([
 
 export const parse = <A = unknown>(schema: AvroSchema, options: ParseOptions = {}): Type<A> => {
   const registry: Registry = {
+    effectRecords: options.effectRecords === true,
     nodes: new Map(),
-    aliases: new Map()
+    aliases: new Map(),
+    unions: []
   }
-  for (const definition of options.definitions ?? []) compile(definition, registry, options.namespace)
-  const node = compile(schema, registry, options.namespace)
+  for (const definition of options.definitions ?? []) compileRoot(definition, registry, options.namespace)
+  const node = compileRoot(schema, registry, options.namespace)
+  // A later definition can supply an alias used by an earlier union.
+  for (const branches of registry.unions) validateUnion(branches)
+  registry.unions.length = 0
 
   const api: Type<A> = {
     schema,
@@ -400,6 +412,16 @@ export const decodeEffect = <A = unknown>(schema: AvroSchema, buffer: Uint8Array
     catch: (error) => avroError(`Unable to decode Avro value: ${message(error)}`, error)
   })
 
+// Cyclic registry dependencies can return a copy of the root among its definitions.
+const compileRoot = (schema: AvroSchema, registry: Registry, namespace: string | undefined): Node => {
+  if (typeof schema === "object" && "name" in schema && typeof schema.name === "string") {
+    const name = namedSchemaFullName(schema.name, typeof schema.namespace === "string" ? schema.namespace : namespace)
+    const existing = registry.nodes.get(name)
+    if (existing !== undefined && Equal.equals(existing.schema, schema)) return existing
+  }
+  return compile(schema, registry, namespace)
+}
+
 const compile = (schema: AvroSchema, registry: Registry, namespace: string | undefined): Node => {
   if (typeof schema === "string") {
     if (primitiveNames.has(schema as AvroPrimitive)) {
@@ -408,11 +430,9 @@ const compile = (schema: AvroSchema, registry: Registry, namespace: string | und
     return { _tag: "ref", schema, name: qualify(schema, namespace), registry }
   }
   if (Array.isArray(schema)) {
-    return {
-      _tag: "union",
-      schema,
-      branches: schema.map((branch) => compile(branch, registry, namespace))
-    }
+    const branches = schema.map((branch) => compile(branch, registry, namespace))
+    registry.unions.push(branches)
+    return { _tag: "union", schema, branches }
   }
 
   const objectSchema = schema as AvroObjectSchema
@@ -429,21 +449,23 @@ const compile = (schema: AvroSchema, registry: Registry, namespace: string | und
     case "error": {
       const recordSchema = objectSchema as AvroRecordSchema
       const name = namedSchemaFullName(recordSchema.name, recordSchema.namespace ?? namespace)
-      const existing = registry.nodes.get(name)
-      if (existing !== undefined) {
-        return existing
-      }
+      const effectKeys = registry.effectRecords ? new Set(recordSchema.fields.map((field) => field.name)) : undefined
+      if (typeof recordSchema["x-effect-tag"] === "string") effectKeys?.add("_tag")
       const record: Extract<Node, { readonly _tag: "record" }> = {
         _tag: "record",
         schema: recordSchema,
+        ...(effectKeys === undefined ? {} : { effectKeys }),
         name,
         fields: []
       }
       registerNamed(recordSchema, name, record, registry)
+      validateUnique(recordSchema.fields.map((field) => field.name), "field", name)
       record.fields = recordSchema.fields.map((field) => ({
         name: field.name,
         node: compile(field.type, registry, namespaceOf(name)),
         defaultValue: field.default,
+        undefinedAsNull: registry.effectRecords && field.default === null,
+        omitNull: registry.effectRecords && field["x-effect-optional"] === true,
         hasDefault: Object.hasOwn(field, "default")
       }))
       return record
@@ -451,12 +473,9 @@ const compile = (schema: AvroSchema, registry: Registry, namespace: string | und
     case "enum": {
       const enumSchema = objectSchema as AvroEnumSchema
       const name = namedSchemaFullName(enumSchema.name, enumSchema.namespace ?? namespace)
-      const existing = registry.nodes.get(name)
-      if (existing !== undefined) {
-        return existing
-      }
       const node: Node = { _tag: "enum", schema: enumSchema, name, symbols: enumSchema.symbols }
       registerNamed(enumSchema, name, node, registry)
+      validateUnique(enumSchema.symbols, "symbol", name)
       return node
     }
     case "array": {
@@ -473,10 +492,6 @@ const compile = (schema: AvroSchema, registry: Registry, namespace: string | und
         throw avroError(`Invalid Avro fixed size ${fixedSchema.size}`)
       }
       const name = namedSchemaFullName(fixedSchema.name, fixedSchema.namespace ?? namespace)
-      const existing = registry.nodes.get(name)
-      if (existing !== undefined) {
-        return existing
-      }
       const node: Node = { _tag: "fixed", schema: fixedSchema, name, size: fixedSchema.size }
       registerNamed(fixedSchema, name, node, registry)
       return node
@@ -507,7 +522,30 @@ const primitive = (type: AvroPrimitive, schema: AvroSchema): Node => {
   }
 }
 
+const validateUnique = (names: ReadonlyArray<string>, kind: string, owner: string) => {
+  const seen = new Set<string>()
+  for (const name of names) {
+    if (seen.has(name)) throw avroError(`Duplicate Avro ${kind} ${name} in ${owner}`)
+    seen.add(name)
+  }
+}
+
+const validateUnion = (branches: ReadonlyArray<Node>) => {
+  if (branches.length === 0) throw avroError("Empty Avro union")
+  const seen = new Set<string>()
+  for (const branch of branches) {
+    const node = resolveNode(branch)
+    if (node._tag === "union") throw avroError("Nested Avro union")
+    const key = "name" in node ? `named:${node.name}` : node._tag
+    if (seen.has(key)) {
+      throw avroError(`Duplicate Avro union branch ${"name" in node ? node.name : node._tag}`)
+    }
+    seen.add(key)
+  }
+}
+
 const registerNamed = (schema: AvroNamedSchema, name: string, node: Node, registry: Registry) => {
+  if (registry.nodes.has(name)) throw avroError(`Duplicate Avro name ${name}`)
   registry.nodes.set(name, node)
   for (const alias of schema.aliases ?? []) {
     registry.aliases.set(qualify(alias, namespaceOf(name)), name)
@@ -534,8 +572,11 @@ const readNode = (inputNode: Node, reader: BinaryReader): unknown => {
     switch (node._tag) {
       case "null":
         return null
-      case "boolean":
-        return reader.readByte() === 1
+      case "boolean": {
+        const value = reader.readByte()
+        if (value !== 0 && value !== 1) throw avroError(`Invalid Avro boolean byte: ${value}`)
+        return value === 1
+      }
       case "int": {
         const value = reader.readLong()
         if (!isAvroInt(value)) throw avroError(`Avro int is outside the signed 32-bit range: ${value}`)
@@ -582,7 +623,8 @@ const readNode = (inputNode: Node, reader: BinaryReader): unknown => {
       case "record": {
         const out: Record<string, unknown> = {}
         for (const field of node.fields) {
-          setOwn(out, field.name, readNode(field.node, reader))
+          const item = readNode(field.node, reader)
+          if (!field.omitNull || item !== null) setOwn(out, field.name, item)
         }
         if (reader.restoreTags && typeof node.schema["x-effect-tag"] === "string") {
           out._tag = node.schema["x-effect-tag"]
@@ -698,12 +740,7 @@ const writeNode = (node: Node, value: unknown, writer: BinaryWriter): void => {
         throw expected(node, value)
       }
       for (const field of node.fields) {
-        const fieldValue = Object.hasOwn(value, field.name)
-          ? value[field.name]
-          : field.hasDefault
-          ? field.defaultValue
-          : undefined
-        writeNode(field.node, fieldValue, writer)
+        writeNode(field.node, recordFieldValue(field, value), writer)
       }
       return
     }
@@ -719,6 +756,12 @@ const writeNode = (node: Node, value: unknown, writer: BinaryWriter): void => {
     case "ref":
       return writeNode(resolveNode(node), value, writer)
   }
+}
+
+const recordFieldValue = (field: FieldNode, value: Record<string, unknown>): unknown => {
+  if (!Object.hasOwn(value, field.name)) return field.defaultValue
+  const item = value[field.name]
+  return field.undefinedAsNull && item === undefined ? null : item
 }
 
 const matchesNode = (node: Node, value: unknown, active = new Map<Node, Set<unknown>>()): boolean => {
@@ -752,13 +795,16 @@ const matchesNode = (node: Node, value: unknown, active = new Map<Node, Set<unkn
         return Array.isArray(value) && value.every((item) => matchesNode(node.item, item, active))
       case "map":
         return isRecordLike(value) && Object.values(value).every((item) => matchesNode(node.value, item, active))
-      case "record":
+      case "record": {
+        const keys = node.effectKeys
         return isRecordLike(value) &&
           tagMatches(node, value) &&
+          (keys === undefined || Object.keys(value).every((key) => keys.has(key))) &&
           node.fields.every((field) =>
             (Object.hasOwn(value, field.name) || field.hasDefault) &&
-            matchesNode(field.node, Object.hasOwn(value, field.name) ? value[field.name] : field.defaultValue, active)
+            matchesNode(field.node, recordFieldValue(field, value), active)
           )
+      }
       case "union":
         return node.branches.some((branch) => matchesNode(branch, value, active))
       case "ref":
@@ -775,11 +821,13 @@ const tagMatches = (node: Extract<Node, { readonly _tag: "record" }>, value: Rec
 }
 
 const readBlocks = (reader: BinaryReader, read: (count: number) => void) => {
+  let total = 0
   while (true) {
     const count = reader.readLong()
     if (count === 0) return
     const actualCount = Math.abs(count)
-    reader.budget.collection(actualCount)
+    reader.budget.collection(actualCount, total)
+    total += actualCount
     if (count < 0) {
       const size = reader.readLong()
       if (size < 0 || size > reader.budget.limits.maxBlockBytes || size > reader.buffer.length - reader.offset) {
@@ -793,7 +841,7 @@ const readBlocks = (reader: BinaryReader, read: (count: number) => void) => {
 }
 
 const textEncoder = new TextEncoder()
-const textDecoder = new TextDecoder("utf-8", { ignoreBOM: true })
+const textDecoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
 
 class BinaryWriter {
   private readonly chunks: Array<Uint8Array> = []
@@ -927,7 +975,12 @@ class BinaryReader {
   }
 
   readString(): string {
-    return textDecoder.decode(this.readBytes())
+    const bytes = this.readBytes()
+    try {
+      return textDecoder.decode(bytes)
+    } catch (cause) {
+      throw avroError("Invalid UTF-8 in Avro string", cause)
+    }
   }
 
   private ensure(bytes: number) {

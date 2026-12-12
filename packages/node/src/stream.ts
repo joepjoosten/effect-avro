@@ -1,21 +1,17 @@
 import * as Avro from "@effect-avro/core"
 import { Buffer } from "node:buffer"
-import { randomBytes } from "node:crypto"
 import type { ContainerEncodeOptions, ContainerFile } from "./index.js"
 import {
   avroContainerError,
-  BinaryWriter,
   codecMetadataKey,
+  countCollectionItems,
   decodeBlock,
-  encodeBlock,
   magic,
-  normalizeMetadata,
+  makeContainerWriter,
   parseCodec,
   parseSchema,
   schemaMetadataKey,
-  syncMarkerSize,
-  toBuffer,
-  writeMetadata
+  syncMarkerSize
 } from "./internal/container.js"
 
 export type ContainerHeader = Omit<ContainerFile<never>, "values">
@@ -35,14 +31,13 @@ export async function* decodeContainerEvents<A = unknown>(
     if (!(await reader.readFixed(magic.length)).equals(magic)) {
       throw avroContainerError("Invalid Avro object container magic header")
     }
+    const countMetadata = countCollectionItems(budget.limits.maxCollectionItems, "metadata")
     const metadata: Record<string, Buffer> = {}
     while (true) {
       const count = await reader.readLong()
       if (count === 0) break
       const actualCount = Math.abs(count)
-      if (actualCount > budget.limits.maxCollectionItems) {
-        throw avroContainerError("Avro metadata maxCollectionItems exceeded")
-      }
+      countMetadata(actualCount)
       const size = count < 0 ? await reader.readLong() : undefined
       if (size !== undefined && (size < 0 || size > budget.limits.maxBytes)) {
         throw avroContainerError("Invalid metadata block size")
@@ -62,10 +57,12 @@ export async function* decodeContainerEvents<A = unknown>(
     const syncMarker = await reader.readFixed(syncMarkerSize)
     const type = Avro.parse<A>(schema, options)
     yield { _tag: "Header", header: { schema, codec, metadata, syncMarker } }
+    const countRecords = countCollectionItems(budget.limits.maxCollectionItems, "records")
     while (true) {
       const count = await reader.readLongOrEnd()
       if (count === undefined) return
       if (count <= 0) throw avroContainerError(`Invalid Avro object container block count ${count}`)
+      countRecords(count)
       budget.collection(count)
       const size = await reader.readLong()
       if (size < 0 || size > budget.limits.maxBytes) throw avroContainerError("Invalid or oversized container block")
@@ -104,44 +101,10 @@ export async function* encodeContainerIterable<A>(
   values: Iterable<A> | AsyncIterable<A>,
   options: ContainerEncodeOptions = {}
 ): AsyncGenerator<Buffer> {
-  const codec = options.codec ?? "null"
-  const syncMarker = options.syncMarker === undefined ? randomBytes(syncMarkerSize) : toBuffer(options.syncMarker)
-  if (syncMarker.length !== syncMarkerSize) throw avroContainerError(`Avro sync marker must be ${syncMarkerSize} bytes`)
-  const blockSize = options.blockSize ?? 1000
-  const maxBlockBytes = options.maxBlockBytes ?? Avro.defaultDecodeLimits.maxBlockBytes
-  if (!Number.isSafeInteger(blockSize) || blockSize <= 0) throw avroContainerError("Invalid Avro block size")
-  if (!Number.isSafeInteger(maxBlockBytes) || maxBlockBytes < 0) throw avroContainerError("Invalid Avro maxBlockBytes")
-  const type = Avro.parse<A>(schema, options.parseOptions)
-  const metadata = normalizeMetadata(options.metadata)
-  metadata[schemaMetadataKey] = Buffer.from(JSON.stringify(schema), "utf8")
-  metadata[codecMetadataKey] = Buffer.from(codec, "utf8")
-  const header = new BinaryWriter()
-  header.writeBuffer(magic)
-  writeMetadata(metadata, header)
-  header.writeBuffer(syncMarker)
-  yield header.toBuffer()
-  let chunks: Array<Buffer> = []
-  let bytes = 0
-  const flush = () => {
-    const encoded = encodeBlock(codec, Buffer.concat(chunks))
-    const writer = new BinaryWriter()
-    writer.writeLong(chunks.length)
-    writer.writeLong(encoded.length)
-    writer.writeBuffer(encoded)
-    writer.writeBuffer(syncMarker)
-    chunks = []
-    bytes = 0
-    return writer.toBuffer()
-  }
-  for await (const value of values) {
-    const encoded = Buffer.from(type.toBuffer(value))
-    if (encoded.length > maxBlockBytes) throw avroContainerError("Avro record exceeds maxBlockBytes")
-    if (chunks.length > 0 && bytes + encoded.length > maxBlockBytes) yield flush()
-    chunks.push(encoded)
-    bytes += encoded.length
-    if (chunks.length >= blockSize || bytes >= maxBlockBytes) yield flush()
-  }
-  if (chunks.length > 0) yield flush()
+  const writer = makeContainerWriter<A>(schema, options)
+  yield writer.header
+  for await (const value of values) yield* writer.append(value)
+  yield* writer.finish()
 }
 
 class AsyncByteReader {

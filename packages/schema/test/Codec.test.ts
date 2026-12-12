@@ -1,3 +1,4 @@
+import * as Avro from "@effect-avro/core"
 import { describe, expect, it } from "@effect/vitest"
 import { Effect, Schema } from "effect"
 import {
@@ -285,4 +286,48 @@ it("exposes decode budget overrides through the schema codec", () => {
   const bytes = Schema.encodeSync(expanded)(["a", "b"])
   expect(() => Schema.decodeUnknownSync(limited)(bytes)).toThrow("maxValues")
   expect(Schema.decodeUnknownSync(expanded)(bytes)).toEqual(["a", "b"])
+})
+
+it("keeps all fields of overlapping native record unions", () => {
+  const codec = avro(Schema.Union([Schema.Struct({ x: Long }), Schema.Struct({ x: Long, y: Long })]))
+  const bytes = Uint8Array.of(2, 2, 4)
+  const value = { x: 1, y: 2 }
+  expect(Schema.decodeUnknownSync(codec)(bytes)).toEqual(value)
+  expect(Schema.encodeSync(codec)(value)).toEqual(bytes)
+})
+
+it("keeps the wider record in nested unions even when the first record accepts its common fields", () => {
+  const schema = {
+    type: "array",
+    items: {
+      type: "map",
+      values: [
+        { type: "record", name: "Small", fields: [{ name: "x", type: "int" }] },
+        { type: "record", name: "Large", fields: [{ name: "x", type: "int" }, { name: "y", type: "int" }] }
+      ]
+    }
+  } as const
+  const codec = avro(fromAvroSchema(schema))
+  const value = [{ a: { x: 1 }, b: { x: 2, y: 3 } }]
+  const bytes = Uint8Array.of(2, 4, 2, 97, 0, 2, 2, 98, 2, 4, 6, 0, 0)
+  expect(Schema.decodeUnknownSync(codec)(bytes)).toEqual(value)
+  expect(Schema.encodeSync(codec)(value)).toEqual(bytes)
+})
+
+it("applies optional metadata only from the branch selected on the wire", () => {
+  const schema = [
+    { type: "record", name: "Required", fields: [{ name: "x", type: ["null", "string"] }] },
+    {
+      type: "record",
+      name: "Optional",
+      fields: [
+        { name: "x", type: ["null", "string"], default: null, "x-effect-optional": true }
+      ]
+    }
+  ] as const
+  const codec = avro(fromAvroSchema(schema))
+  expect(Avro.parse(schema).fromBuffer(Uint8Array.of(2, 0))).toEqual({ x: null })
+  expect(Schema.decodeUnknownSync(codec)(Uint8Array.of(0, 0))).toEqual({ x: null })
+  expect(Schema.decodeUnknownSync(codec)(Uint8Array.of(2, 0))).toEqual({})
+  expect(Schema.encodeSync(codec)({})).toEqual(Uint8Array.of(2, 0))
 })

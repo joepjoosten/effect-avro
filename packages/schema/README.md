@@ -45,4 +45,6 @@ const Imported = fromAvroSchema(avroJson)
 
 Imported schemas retain their original Avro definitions and metadata when recompiled or embedded. Avro field defaults do not make fields optional in the imported Effect schema.
 
+When a schema contains a union with two or more non-null branches, `avro` checks the entire value for excess record properties. This prevents a narrower branch from silently dropping fields belonging to a wider branch. Use tagged records when different alternatives have identical field shapes and you need to preserve their identity.
+
 Pass `limits` to `avro(schema, { limits })` or `compileAvro` to configure the core decode budgets, including trusted inputs larger than the default limits.

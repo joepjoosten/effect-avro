@@ -12,7 +12,7 @@ This repository publishes five packages under the `@effect-avro` npm scope:
 | `@effect-avro/kafka`           | Kafka key/value serializers and deserializers.                                                     |
 | `@effect-avro/node`            | Node.js Avro object-container file helpers.                                                        |
 
-The packages target Effect v4 and currently use `effect@4.1.3`.
+The packages target Effect v4. The workspace tests against `effect@4.2.1`.
 
 ## Install
 
@@ -80,6 +80,8 @@ const value = decode(schema, bytes)
 ```
 
 `@effect-avro/core` is intentionally small and dependency-light. It replaces the previous `avro-js` runtime path for the schema package and exposes plain Avro union values rather than wrapper objects.
+
+Avro `long` values use JavaScript numbers. Encoding and decoding reject integers outside the range from `Number.MIN_SAFE_INTEGER` to `Number.MAX_SAFE_INTEGER`. Check this range before using the codec with producers that write full 64-bit identifiers.
 
 ## Integrations
 

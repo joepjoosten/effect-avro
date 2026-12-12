@@ -1,27 +1,23 @@
 import * as Avro from "@effect-avro/core"
 import { Context, Effect, FileSystem, Layer, PlatformError, Schema } from "effect"
 import { Buffer } from "node:buffer"
-import { randomBytes } from "node:crypto"
 import * as Fs from "node:fs/promises"
 
 import {
   AvroContainerError,
   avroContainerError,
   BinaryReader,
-  BinaryWriter,
   codecMetadataKey,
   type ContainerCodec,
+  countCollectionItems,
   decodeBlock,
   magic,
-  normalizeMetadata,
+  makeContainerWriter,
   parseCodec,
   parseSchema,
   readMetadata,
   schemaMetadataKey,
-  syncMarkerSize,
-  toBuffer,
-  writeBlock,
-  writeMetadata
+  syncMarkerSize
 } from "./internal/container.js"
 import { type ContainerHeader, decodeContainerEvents } from "./stream.js"
 export { AvroContainerError } from "./internal/container.js"
@@ -114,39 +110,11 @@ export const encodeContainer = <A>(
   values: Iterable<A>,
   options: ContainerEncodeOptions = {}
 ): Buffer => {
-  const codec = options.codec ?? "null"
-  const syncMarker = options.syncMarker === undefined ? randomBytes(syncMarkerSize) : toBuffer(options.syncMarker)
-  if (syncMarker.length !== syncMarkerSize) {
-    throw avroContainerError(`Avro sync marker must be ${syncMarkerSize} bytes`)
-  }
-  const blockSize = options.blockSize ?? 1000
-  if (!Number.isInteger(blockSize) || blockSize <= 0) {
-    throw avroContainerError(`Avro block size must be a positive integer, got ${blockSize}`)
-  }
-
-  const metadata = normalizeMetadata(options.metadata)
-  metadata[schemaMetadataKey] = Buffer.from(JSON.stringify(schema), "utf8")
-  metadata[codecMetadataKey] = Buffer.from(codec, "utf8")
-
-  const type = Avro.parse<A>(schema, options.parseOptions)
-  const writer = new BinaryWriter()
-  writer.writeBuffer(magic)
-  writeMetadata(metadata, writer)
-  writer.writeBuffer(syncMarker)
-
-  let block: Array<A> = []
-  for (const value of values) {
-    block.push(value)
-    if (block.length >= blockSize) {
-      writeBlock(block, type, codec, syncMarker, writer, options.maxBlockBytes)
-      block = []
-    }
-  }
-  if (block.length > 0) {
-    writeBlock(block, type, codec, syncMarker, writer, options.maxBlockBytes)
-  }
-
-  return writer.toBuffer()
+  const writer = makeContainerWriter<A>(schema, options)
+  const chunks = [writer.header]
+  for (const value of values) chunks.push(...writer.append(value))
+  chunks.push(...writer.finish())
+  return Buffer.concat(chunks)
 }
 
 export const decodeContainer = <A = unknown>(
@@ -171,11 +139,13 @@ export const decodeContainer = <A = unknown>(
   const type = Avro.parse<A>(schema, options)
   const values: Array<A> = []
 
+  const countRecords = countCollectionItems(budget.limits.maxCollectionItems, "records")
   while (!reader.done) {
     const count = reader.readLong()
     if (count <= 0) {
       throw avroContainerError(`Invalid Avro object container block count ${count}`)
     }
+    countRecords(count)
     budget.collection(count)
     const size = reader.readLong()
     if (size < 0 || size > budget.limits.maxBytes) {
