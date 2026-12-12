@@ -46,3 +46,13 @@ const decoded = decode(schema, bytes)
 - Schema-backed `AvroError` tagged errors for `Effect.catchTag`
 
 Decoding accepts `limits` in parse options. Defaults are 128 levels of nesting, 1,000,000 decoded values and collection items, 64 MiB of input/decoded bytes, and 16 MiB per block. Counts include structural values such as arrays and records. Set explicit nonnegative safe-integer limits for trusted larger inputs. A shared `DecodeBudget` can bound multiple `Type.decodePartial` calls; container readers share a budget across records and blocks.
+
+## Schema validation
+
+`parse` rejects conflicting definitions of the same full name, duplicate record fields, and duplicate enum symbols. Define a named type once and use its name or alias for subsequent references, including recursive fields. A registry dependency cycle may supply an identical copy of a top-level schema in `definitions`.
+
+Unions must contain at least one branch and cannot directly contain another union. Each primitive, array, or map type can appear only once, regardless of logical annotations, item types, or value types. Named branches must have distinct full names after resolving namespaces and aliases. Arrays and maps may contain unions.
+
+## Long values
+
+The codec represents Avro `long` values as JavaScript numbers. Encoding and decoding accept integers from `Number.MIN_SAFE_INTEGER` (−9,007,199,254,740,991) through `Number.MAX_SAFE_INTEGER` (9,007,199,254,740,991), inclusive. Values outside this range raise an `AvroError` to prevent precision loss.

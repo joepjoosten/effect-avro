@@ -161,6 +161,41 @@ it.effect("reports invalid registry responses through the typed error channel", 
     expect((yield* valid.getById(1)).schemaType).toBe("AVRO")
   }))
 
+it.effect("rejects malformed compatibility results through the typed error channel", () =>
+  Effect.gen(function*() {
+    const request = { subject: "s", schema: "string" }
+    for (const body of [null, false, [], {}, { is_compatible: "false" }]) {
+      const client = makeClient({ endpoint: "http://test", fetch: async () => json(body) })
+      expect(yield* Effect.flip(client.checkCompatibility(request))).toMatchObject({
+        _tag: "SchemaRegistryError",
+        message: "Invalid compatibility response"
+      })
+    }
+    for (const body of [{ isCompatible: false }, { is_compatible: false }]) {
+      const client = makeClient({ endpoint: "http://test", fetch: async () => json(body) })
+      expect(yield* client.checkCompatibility(request)).toEqual({ isCompatible: false })
+    }
+  }))
+
+it.effect("checks the schema ID cache on each execution of the same lookup", () =>
+  Effect.gen(function*() {
+    for (const cache of [true, false]) {
+      let calls = 0
+      const client = makeClient({
+        endpoint: "http://test",
+        cache,
+        fetch: async () => {
+          calls++
+          return json({ schema: JSON.stringify("string") })
+        }
+      })
+      const lookup = client.getById(1)
+      yield* lookup
+      yield* lookup
+      expect(calls).toBe(cache ? 1 : 2)
+    }
+  }))
+
 it.effect("keys registration caches by normalized references and reads caches lazily", () =>
   Effect.gen(function*() {
     let calls = 0
@@ -249,6 +284,24 @@ it.effect("uses Confluent raw bytes only for top-level bytes schemas", () =>
       value: { data: new Uint8Array([1, 2, 3]) }
     })
     expect([...frame.subarray(5)]).toEqual([6, 1, 2, 3])
+  }))
+
+it.effect("counts a raw Confluent payload as one value without charging the frame header", () =>
+  Effect.gen(function*() {
+    for (const schema of ["bytes", { type: "bytes" }] as const) {
+      const client = makeClient({
+        endpoint: "http://test",
+        fetch: async () => json({ schema: JSON.stringify(schema) })
+      })
+      const payload = new Uint8Array([1, 2, 3])
+      const frame = encodeConfluentFrame(1, payload)
+      expect(yield* decodeWithRegistry(client, frame, { limits: { maxBytes: 3 } })).toEqual(payload)
+      for (const limits of [{ maxBytes: 1 }, { maxDepth: 0 }, { maxValues: 0 }, { maxBytes: -1 }]) {
+        const error = yield* Effect.flip(decodeWithRegistry(client, frame, { limits }))
+        expect(error._tag).toBe("AvroError")
+        expect(error.message).toContain(Object.keys(limits)[0])
+      }
+    }
   }))
 
 it.effect("aborts an in-flight fetch when its Effect is interrupted", () =>

@@ -1,5 +1,5 @@
 import * as Avro from "@effect-avro/core"
-import { Effect, Schema, SchemaAST, SchemaIssue, SchemaTransformation } from "effect"
+import { Effect, Schema, SchemaAST, SchemaIssue, SchemaParser, SchemaTransformation } from "effect"
 
 export const AvroTypeAnnotationId = "@effect-avro/schema/type"
 export const AvroNameAnnotationId = "@effect-avro/schema/name"
@@ -154,8 +154,28 @@ export const compileAvro = <S extends Schema.Constraint>(
     schema: avroSchema,
     type: Avro.parse(avroSchema as Avro.AvroSchema, {
       restoreTags: true,
+      effectRecords: true,
       ...(options.limits === undefined ? {} : { limits: options.limits })
     })
+  }
+}
+
+const hasCompetingBranches = (schema: AvroSchema): boolean => {
+  if (typeof schema === "string") return false
+  if (Array.isArray(schema)) {
+    return schema.filter((member) => branchName(member) !== "null").length > 1 || schema.some(hasCompetingBranches)
+  }
+  const concrete = normalizeObjectType(schema)
+  switch (concrete.type) {
+    case "record":
+    case "error":
+      return concrete.fields.some((field: AvroRecordField) => hasCompetingBranches(field.type))
+    case "array":
+      return hasCompetingBranches(concrete.items)
+    case "map":
+      return hasCompetingBranches(concrete.values)
+    default:
+      return typeof concrete.type !== "string" && hasCompetingBranches(concrete.type)
   }
 }
 
@@ -164,20 +184,27 @@ export const avro = <S extends Schema.Constraint>(
   options: AvroCodecOptions = {}
 ): AvroCodec<S> => {
   const compiled = compileAvro(schema, options)
-  const registry = makeRuntimeRegistry(compiled.schema, options.namespace)
 
+  // Check all fields before Effect can choose a narrower union member and strip
+  // fields belonging to the writer's branch. Effect flips the parameter for encoding.
+  const sourceSchema = hasCompetingBranches(compiled.schema)
+    ? Schema.declareConstructor<S["Type"], S["Encoded"]>()([schema], ([source]) => {
+      const parse = SchemaParser.decodeUnknownEffect(source)
+      return (input, _, options) => parse(input, { ...options, onExcessProperty: "error" })
+    })
+    : schema
   const codec = BinarySchema.pipe(
     Schema.decodeTo(
-      schema,
+      sourceSchema,
       SchemaTransformation.transformEffect({
         decode: (buffer) =>
           Effect.try({
-            try: () => fromAvroRuntime(compiled.type.fromBuffer(buffer), compiled.schema, registry),
+            try: () => compiled.type.fromBuffer(buffer),
             catch: (error) => avroIssue(buffer, `Unable to decode Avro buffer: ${message(error)}`)
           }),
         encode: (value) =>
           Effect.try({
-            try: () => compiled.type.toBuffer(toAvroRuntime(value, compiled.schema, registry)),
+            try: () => compiled.type.toBuffer(value),
             catch: (error) => avroIssue(value, `Unable to encode Avro buffer: ${message(error)}`)
           })
       })
@@ -643,260 +670,6 @@ const unsupported = (ast: SchemaAST.AST, path: ReadonlyArray<string>) =>
 
 const formatPath = (path: ReadonlyArray<string>) => path.join(".")
 
-type RuntimeRegistry = {
-  readonly named: Map<string, AvroNamedSchema>
-  readonly namespace: string | undefined
-}
-
-const makeRuntimeRegistry = (schema: AvroSchema, namespace?: string): RuntimeRegistry => {
-  const registry: RuntimeRegistry = {
-    named: new Map(),
-    namespace
-  }
-  collectRuntimeNames(schema, registry, namespace)
-  return registry
-}
-
-const collectRuntimeNames = (schema: AvroSchema, registry: RuntimeRegistry, namespace?: string): void => {
-  if (typeof schema === "string") {
-    return
-  }
-  if (Array.isArray(schema)) {
-    for (const member of schema) {
-      collectRuntimeNames(member, registry, namespace)
-    }
-    return
-  }
-  const concrete = normalizeObjectType(schema)
-  if (isNamedSchema(concrete)) {
-    const name = fullName(concrete.name, concrete.namespace ?? namespace)
-    registry.named.set(name, concrete)
-    for (const alias of concrete.aliases ?? []) registry.named.set(fullName(alias, splitName(name).namespace), concrete)
-    const childNamespace = splitName(name).namespace
-    if (concrete.type === "record" || concrete.type === "error") {
-      for (const field of concrete.fields) {
-        collectRuntimeNames(field.type, registry, childNamespace)
-      }
-    }
-    return
-  }
-  if (concrete.type === "array") {
-    collectRuntimeNames(concrete.items, registry, namespace)
-  } else if (concrete.type === "map") {
-    collectRuntimeNames(concrete.values, registry, namespace)
-  } else if (typeof concrete.type !== "string") {
-    collectRuntimeNames(concrete.type, registry, namespace)
-  }
-}
-
-const fromAvroRuntime = (
-  value: unknown,
-  schema: AvroSchema,
-  registry: RuntimeRegistry,
-  namespace = registry.namespace
-): unknown => {
-  const resolved = resolveRuntimeSchema(schema, registry, namespace)
-  if (Array.isArray(resolved)) {
-    if (value === null) {
-      return null
-    }
-    const branch = resolved.find((member) =>
-      branchName(member) !== "null" && matchesAvro(member, value, registry, namespace)
-    )
-    return branch === undefined ? value : fromAvroRuntime(value, branch, registry, namespace)
-  }
-  if (typeof resolved === "string") {
-    return value
-  }
-
-  const concrete = normalizeObjectType(resolved)
-  switch (concrete.type) {
-    case "record":
-    case "error": {
-      if (!isRecordLike(value)) {
-        return value
-      }
-      const out: Record<string, unknown> = {}
-      for (const field of concrete.fields) {
-        if (field["x-effect-optional"] === true && value[field.name] === null) continue
-        setOwn(
-          out,
-          field.name,
-          fromAvroRuntime(
-            value[field.name],
-            field.type,
-            registry,
-            splitName(fullName(concrete.name, concrete.namespace ?? namespace)).namespace ?? ""
-          )
-        )
-      }
-      const tag = concrete[EffectTagMetadataKey]
-      if (tag !== undefined) {
-        out._tag = tag
-      }
-      return out
-    }
-    case "array":
-      return Array.isArray(value)
-        ? value.map((item) => fromAvroRuntime(item, concrete.items, registry, namespace))
-        : value
-    case "map":
-      return isRecordLike(value)
-        ? Object.fromEntries(
-          Object.entries(value).map(([key, item]) => [key, fromAvroRuntime(item, concrete.values, registry, namespace)])
-        )
-        : value
-    default:
-      return value
-  }
-}
-
-const toAvroRuntime = (
-  value: unknown,
-  schema: AvroSchema,
-  registry: RuntimeRegistry,
-  namespace = registry.namespace
-): unknown => {
-  const resolved = resolveRuntimeSchema(schema, registry, namespace)
-  if (Array.isArray(resolved)) {
-    const branch = resolved.find((member) => matchesAvro(member, value, registry, namespace))
-    return branch === undefined ? value : toAvroRuntime(value, branch, registry, namespace)
-  }
-  if (typeof resolved === "string") {
-    return primitiveToAvroRuntime(value, resolved)
-  }
-
-  const concrete = normalizeObjectType(resolved)
-  switch (concrete.type) {
-    case "record":
-    case "error": {
-      if (!isRecordLike(value)) {
-        return value
-      }
-      const out: Record<string, unknown> = {}
-      for (const field of concrete.fields) {
-        const item = value[field.name] === undefined && field.default === null ? null : value[field.name]
-        setOwn(
-          out,
-          field.name,
-          toAvroRuntime(
-            item,
-            field.type,
-            registry,
-            splitName(fullName(concrete.name, concrete.namespace ?? namespace)).namespace ?? ""
-          )
-        )
-      }
-      if (concrete[EffectTagMetadataKey] !== undefined) out._tag = value._tag
-      return out
-    }
-    case "array":
-      return Array.isArray(value)
-        ? value.map((item) => toAvroRuntime(item, concrete.items, registry, namespace))
-        : value
-    case "map":
-      return isRecordLike(value)
-        ? Object.fromEntries(
-          Object.entries(value).map(([key, item]) => [key, toAvroRuntime(item, concrete.values, registry, namespace)])
-        )
-        : value
-    case "fixed":
-      return toBytes(value)
-    default:
-      if (concrete.type === "bytes") {
-        return toBytes(value)
-      }
-      return value
-  }
-}
-
-const primitiveToAvroRuntime = (value: unknown, primitive: string): unknown =>
-  primitive === "bytes" ? toBytes(value) : value
-
-const toBytes = (value: unknown): unknown => {
-  if (value instanceof Uint8Array) {
-    return value
-  }
-  return value
-}
-
-const matchesAvro = (
-  schema: AvroSchema,
-  value: unknown,
-  registry: RuntimeRegistry,
-  namespace = registry.namespace
-): boolean => {
-  const resolved = resolveRuntimeSchema(schema, registry, namespace)
-  if (Array.isArray(resolved)) {
-    return resolved.some((member) => matchesAvro(member, value, registry, namespace))
-  }
-  if (typeof resolved === "string") {
-    switch (resolved) {
-      case "null":
-        return value === null
-      case "boolean":
-        return typeof value === "boolean"
-      case "string":
-        return typeof value === "string"
-      case "int":
-      case "long":
-      case "float":
-      case "double":
-        return typeof value === "number"
-      case "bytes":
-        return value instanceof Uint8Array
-      default:
-        return matchesAvro(resolveRuntimeSchema(resolved, registry, namespace), value, registry, namespace)
-    }
-  }
-  const concrete = normalizeObjectType(resolved)
-  switch (concrete.type) {
-    case "record":
-    case "error":
-      return isRecordLike(value) &&
-        (
-          concrete[EffectTagMetadataKey] === undefined ||
-          value._tag === concrete[EffectTagMetadataKey] ||
-          !Object.hasOwn(value, "_tag")
-        ) &&
-        concrete.fields.every((field: AvroRecordField) =>
-          field.default !== undefined || Object.hasOwn(value, field.name)
-        )
-    case "enum":
-      return typeof value === "string" && concrete.symbols.includes(value)
-    case "array":
-      return Array.isArray(value)
-    case "map":
-      return isRecordLike(value) && !Array.isArray(value)
-    case "fixed":
-      return value instanceof Uint8Array && value.byteLength === concrete.size
-    default:
-      return typeof concrete.type === "string" ? matchesAvro(concrete.type, value, registry, namespace) : false
-  }
-}
-
-const resolveRuntimeSchema = (
-  schema: AvroSchema,
-  registry: RuntimeRegistry,
-  namespace = registry.namespace
-): AvroSchema => {
-  if (typeof schema === "string" && !primitiveNames.has(schema as AvroPrimitive)) {
-    const resolved = registry.named.get(fullName(schema, namespace))
-    if (resolved === undefined) throw avroSchemaError(`Unknown Avro type reference ${schema}`)
-    return resolved
-  }
-  if (!Array.isArray(schema) && typeof schema !== "string") {
-    const concrete = normalizeObjectType(schema)
-    if (
-      typeof concrete.type === "string" && !isComplexTypeName(concrete.type) &&
-      !primitiveNames.has(concrete.type as AvroPrimitive)
-    ) {
-      return resolveRuntimeSchema(concrete.type, registry, namespace)
-    }
-  }
-  return schema
-}
-
 const normalizeObjectType = (schema: AvroSchema): any => {
   if (typeof schema === "string" || Array.isArray(schema)) {
     return schema
@@ -940,12 +713,6 @@ const unqualified = (name: string): string => {
   const index = name.lastIndexOf(".")
   return index === -1 ? name : name.slice(index + 1)
 }
-
-const isComplexTypeName = (type: string) =>
-  type === "record" || type === "error" || type === "enum" || type === "array" || type === "map" || type === "fixed"
-
-const isRecordLike = (value: unknown): value is Record<string, unknown> =>
-  typeof value === "object" && value !== null && !Array.isArray(value)
 
 type FromAvroContext = {
   readonly namespace: string | undefined

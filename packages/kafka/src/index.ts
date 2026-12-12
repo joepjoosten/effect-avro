@@ -114,7 +114,7 @@ export const decodeMessagePayload = <A = unknown>(
   message: KafkaMessage,
   location: KafkaPayloadLocation,
   options?: Avro.ParseOptions
-): Effect.Effect<A, Registry.SchemaRegistryClientError | Avro.AvroError | KafkaAvroError> =>
+): Effect.Effect<A, KafkaAvroError> =>
   Effect.gen(function*() {
     const payload = location === "key" ? message.key : message.value
     if (payload === null || payload === undefined) {
@@ -175,15 +175,15 @@ export interface KafkaAvroService {
     message: KafkaMessage,
     location: KafkaPayloadLocation,
     options?: Avro.ParseOptions
-  ) => Effect.Effect<A, Registry.SchemaRegistryClientError | Avro.AvroError | KafkaAvroError>
+  ) => Effect.Effect<A, KafkaAvroError>
   readonly decodeMessageKey: <A = unknown>(
     message: KafkaMessage,
     options?: Avro.ParseOptions
-  ) => Effect.Effect<A, Registry.SchemaRegistryClientError | Avro.AvroError | KafkaAvroError>
+  ) => Effect.Effect<A, KafkaAvroError>
   readonly decodeMessageValue: <A = unknown>(
     message: KafkaMessage,
     options?: Avro.ParseOptions
-  ) => Effect.Effect<A, Registry.SchemaRegistryClientError | Avro.AvroError | KafkaAvroError>
+  ) => Effect.Effect<A, KafkaAvroError>
   readonly encodeMessagePayload: <A>(
     message: Pick<KafkaMessage, "topic">,
     location: KafkaPayloadLocation,
@@ -263,13 +263,12 @@ export const deserializeRegistryValue = deserializeRegistry
 export const decodeKey = <A = unknown>(
   message: KafkaMessage,
   options?: Avro.ParseOptions
-): Effect.Effect<A, Registry.SchemaRegistryClientError | Avro.AvroError | KafkaAvroError, KafkaAvro> =>
-  KafkaAvro.use((kafka) => kafka.decodeMessageKey<A>(message, options))
+): Effect.Effect<A, KafkaAvroError, KafkaAvro> => KafkaAvro.use((kafka) => kafka.decodeMessageKey<A>(message, options))
 
 export const decodeValue = <A = unknown>(
   message: KafkaMessage,
   options?: Avro.ParseOptions
-): Effect.Effect<A, Registry.SchemaRegistryClientError | Avro.AvroError | KafkaAvroError, KafkaAvro> =>
+): Effect.Effect<A, KafkaAvroError, KafkaAvro> =>
   KafkaAvro.use((kafka) => kafka.decodeMessageValue<A>(message, options))
 
 export const encodeKey = <A>(

@@ -1,7 +1,9 @@
 import * as Avro from "@effect-avro/core"
 import { Schema } from "effect"
 import { Buffer } from "node:buffer"
+import { randomBytes } from "node:crypto"
 import * as Zlib from "node:zlib"
+import type { ContainerEncodeOptions } from "../index.js"
 export type ContainerCodec = "null" | "deflate"
 
 export class AvroContainerError extends Schema.TaggedError<AvroContainerError>()("AvroContainerError", {
@@ -13,29 +15,51 @@ export const schemaMetadataKey = "avro.schema"
 export const codecMetadataKey = "avro.codec"
 export const syncMarkerSize = 16
 
-export const writeBlock = <A>(
-  values: ReadonlyArray<A>,
-  type: Avro.Type<A>,
-  codec: ContainerCodec,
-  syncMarker: Buffer,
-  writer: BinaryWriter,
-  maxBlockBytes?: number
-) => {
-  const raw = Buffer.concat(values.map((value) => Buffer.from(type.toBuffer(value))))
-  if (
-    maxBlockBytes !== undefined &&
-    (!Number.isSafeInteger(maxBlockBytes) || maxBlockBytes < 0 || raw.length > maxBlockBytes)
-  ) {
-    throw avroContainerError("Avro block exceeds maxBlockBytes")
+export const makeContainerWriter = <A>(schema: Avro.AvroSchema, options: ContainerEncodeOptions) => {
+  const codec = options.codec ?? "null"
+  const syncMarker = options.syncMarker === undefined ? randomBytes(syncMarkerSize) : toBuffer(options.syncMarker)
+  if (syncMarker.length !== syncMarkerSize) throw avroContainerError(`Avro sync marker must be ${syncMarkerSize} bytes`)
+  const blockSize = options.blockSize ?? 1000
+  const maxBlockBytes = options.maxBlockBytes ?? Avro.defaultDecodeLimits.maxBlockBytes
+  if (!Number.isSafeInteger(blockSize) || blockSize <= 0) throw avroContainerError("Invalid Avro block size")
+  if (!Number.isSafeInteger(maxBlockBytes) || maxBlockBytes < 0) throw avroContainerError("Invalid Avro maxBlockBytes")
+  const type = Avro.parse<A>(schema, options.parseOptions)
+  const metadata = normalizeMetadata(options.metadata)
+  metadata[schemaMetadataKey] = Buffer.from(JSON.stringify(schema), "utf8")
+  metadata[codecMetadataKey] = Buffer.from(codec, "utf8")
+  const header = new BinaryWriter()
+  header.writeBuffer(magic)
+  writeMetadata(metadata, header)
+  header.writeBuffer(syncMarker)
+
+  let chunks: Array<Buffer> = []
+  let bytes = 0
+  const flush = () => {
+    const encoded = encodeBlock(codec, Buffer.concat(chunks))
+    const writer = new BinaryWriter()
+    writer.writeLong(chunks.length)
+    writer.writeLong(encoded.length)
+    writer.writeBuffer(encoded)
+    writer.writeBuffer(syncMarker)
+    chunks = []
+    bytes = 0
+    return writer.toBuffer()
   }
-  const encoded = encodeBlock(codec, raw)
-  writer.writeLong(values.length)
-  writer.writeLong(encoded.length)
-  writer.writeBuffer(encoded)
-  writer.writeBuffer(syncMarker)
+  function* append(value: A): Generator<Buffer> {
+    const encoded = Buffer.from(type.toBuffer(value))
+    if (encoded.length > maxBlockBytes) throw avroContainerError("Avro record exceeds maxBlockBytes")
+    if (chunks.length > 0 && bytes + encoded.length > maxBlockBytes) yield flush()
+    chunks.push(encoded)
+    bytes += encoded.length
+    if (chunks.length >= blockSize || bytes >= maxBlockBytes) yield flush()
+  }
+  function* finish(): Generator<Buffer> {
+    if (chunks.length > 0) yield flush()
+  }
+  return { header: header.toBuffer(), append, finish }
 }
 
-export const encodeBlock = (codec: ContainerCodec, block: Buffer): Buffer => {
+const encodeBlock = (codec: ContainerCodec, block: Buffer): Buffer => {
   switch (codec) {
     case "null":
       return block
@@ -53,8 +77,11 @@ export const decodeBlock = (
     case "null":
       if (block.length > maxOutputLength) throw avroContainerError("Avro block exceeds maxBlockBytes")
       return block
-    case "deflate":
-      return Zlib.inflateRawSync(block, { maxOutputLength: Math.max(1, maxOutputLength) })
+    case "deflate": {
+      const inflated = Zlib.inflateRawSync(block, { maxOutputLength: Math.max(1, maxOutputLength) })
+      if (inflated.length > maxOutputLength) throw avroContainerError("Avro block exceeds maxBlockBytes")
+      return inflated
+    }
   }
 }
 
@@ -80,17 +107,24 @@ export const writeMetadata = (metadata: Record<string, Buffer>, writer: BinaryWr
   writer.writeLong(0)
 }
 
+export const countCollectionItems = (limit: number, name: "metadata" | "records") => {
+  let remaining = limit
+  return (count: number) => {
+    if (count > remaining) throw avroContainerError(`Avro ${name} maxCollectionItems exceeded`)
+    remaining -= count
+  }
+}
+
 export const readMetadata = (reader: BinaryReader): Record<string, Buffer> => {
   const out: Record<string, Buffer> = {}
+  const countMetadata = countCollectionItems(reader.budget.limits.maxCollectionItems, "metadata")
   while (true) {
     const count = reader.readLong()
     if (count === 0) {
       return out
     }
     const actualCount = count < 0 ? -count : count
-    if (actualCount > reader.budget.limits.maxCollectionItems) {
-      throw avroContainerError("Avro metadata maxCollectionItems exceeded")
-    }
+    countMetadata(actualCount)
     if (count < 0) {
       reader.readLong()
     }

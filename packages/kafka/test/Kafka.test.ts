@@ -1,13 +1,15 @@
-import { makeClient, SchemaRegistry } from "@effect-avro/schema-registry"
+import { encodeConfluentFrame, makeClient, SchemaRegistry } from "@effect-avro/schema-registry"
 import { describe, expect, it } from "@effect/vitest"
 import { Effect, Layer } from "effect"
 import {
   avroDeserializer,
   avroSerializer,
+  decodeMessageKey,
   decodeMessageValue,
   decodeValue,
   KafkaAvro,
   type KafkaAvroError,
+  registryDeserializer,
   registryValueSerializer,
   serializeRegistryValue
 } from "../src/index.js"
@@ -142,6 +144,26 @@ it.effect("attaches message context while preserving the underlying decode error
         offset: "3",
         location: "value",
         cause: { _tag: entry.tag }
+      })
+    }
+  }))
+
+it.effect("propagates raw bytes limits and wraps failures with Kafka message context", () =>
+  Effect.gen(function*() {
+    const client = makeClient({ endpoint: "http://test", fetch: async () => json({ schema: JSON.stringify("bytes") }) })
+    const payload = encodeConfluentFrame(1, new Uint8Array([1, 2, 3]))
+    const options = { limits: { maxBytes: 1 } }
+    const error = yield* Effect.flip(registryDeserializer(client, options)(payload))
+    expect(error._tag).toBe("AvroError")
+    const message = { topic: "t", key: payload, value: payload }
+    for (const location of ["key", "value"] as const) {
+      const decode = location === "key" ? decodeMessageKey : decodeMessageValue
+      const failure: KafkaAvroError = yield* Effect.flip(decode(client, message, options))
+      expect(failure).toMatchObject({
+        _tag: "KafkaAvroError",
+        topic: "t",
+        location,
+        cause: { _tag: "AvroError", message: error.message }
       })
     }
   }))

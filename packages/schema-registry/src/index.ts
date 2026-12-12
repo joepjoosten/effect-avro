@@ -251,12 +251,10 @@ export const makeClient = (options: SchemaRegistryClientOptions): SchemaRegistry
       })
     })
 
-  const getById = (id: number): Effect.Effect<RegisteredSchema, SchemaRegistryClientError> => {
-    const cached = byId.get(id)
-    if (useCache && cached !== undefined) {
-      return Effect.succeed(cached)
-    }
-    return Effect.gen(function*() {
+  const getById = (id: number): Effect.Effect<RegisteredSchema, SchemaRegistryClientError> =>
+    Effect.gen(function*() {
+      const cached = byId.get(id)
+      if (useCache && cached !== undefined) return cached
       const response = yield* request<RegistryResponse>("GET", `/schemas/ids/${id}`)
       const registered = yield* registryEffect(() =>
         normalizeRegisteredSchema(
@@ -268,7 +266,6 @@ export const makeClient = (options: SchemaRegistryClientOptions): SchemaRegistry
       cacheSchema(registered, byId, bySubjectSchema, useCache)
       return registered
     })
-  }
 
   const getVersion = (
     subject: string,
@@ -297,12 +294,12 @@ export const makeClient = (options: SchemaRegistryClientOptions): SchemaRegistry
   ): Effect.Effect<CompatibilityResult, SchemaRegistryClientError> =>
     Effect.gen(function*() {
       const version = requestBody.version ?? "latest"
-      const response = yield* request<{ readonly is_compatible?: boolean; readonly isCompatible?: boolean }>(
+      const response = yield* request<{ readonly is_compatible?: unknown; readonly isCompatible?: unknown } | null>(
         "POST",
         `/compatibility/subjects/${encodeURIComponent(requestBody.subject)}/versions/${version}`,
         registryRequestBody(requestBody)
       )
-      const isCompatible = response.isCompatible ?? response.is_compatible
+      const isCompatible = response?.isCompatible ?? response?.is_compatible
       if (typeof isCompatible !== "boolean") {
         return yield* Effect.fail(schemaRegistryError("Invalid compatibility response"))
       }
@@ -401,13 +398,19 @@ export const decodeWithRegistry = <A = unknown>(
     const registered = yield* client.getById(frame.schemaId)
     const definitions = yield* resolveDefinitions(client, registered)
     return yield* Effect.try({
-      try: () =>
-        isBytesSchema(registered.schema)
-          ? frame.payload as A
-          : Avro.decode<A>(registered.schema, frame.payload, {
-            ...options,
-            definitions: [...(options?.definitions ?? []), ...definitions]
-          }),
+      try: () => {
+        if (isBytesSchema(registered.schema)) {
+          const budget = new Avro.DecodeBudget(options?.limits)
+          budget.enter()
+          budget.consumeBytes(frame.payload.byteLength)
+          budget.leave()
+          return frame.payload as A
+        }
+        return Avro.decode<A>(registered.schema, frame.payload, {
+          ...options,
+          definitions: [...(options?.definitions ?? []), ...definitions]
+        })
+      },
       catch: registryOrAvroError
     })
   })
@@ -628,6 +631,8 @@ const resolveDefinitions = (
 ): Effect.Effect<ReadonlyArray<Avro.AvroSchema>, SchemaRegistryClientError> =>
   Effect.gen(function*() {
     const visited = new Set<string>()
+    // A cycle or a second subject can point back to an already supplied schema.
+    const schemaIds = new Set([root.id])
     const names = new Map<string, string>()
     const definitions: Array<Avro.AvroSchema> = []
     const visit = (reference: SchemaReference): Effect.Effect<void, SchemaRegistryClientError> =>
@@ -642,6 +647,8 @@ const resolveDefinitions = (
           return yield* Effect.fail(schemaRegistryError(`Conflicting schema reference ${reference.name}`))
         }
         names.set(reference.name, identity)
+        if (schemaIds.has(registered.id)) return
+        schemaIds.add(registered.id)
         for (const child of registered.references) yield* visit(child)
         definitions.push(registered.schema)
       })
