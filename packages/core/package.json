@@ -1,6 +1,6 @@
 {
   "name": "@effect-avro/core",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "type": "module",
   "license": "MIT",
   "description": "Effect-native Avro runtime primitives and codecs",
