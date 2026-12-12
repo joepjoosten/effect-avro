@@ -29,9 +29,11 @@ const type = parse(schema)
 const bytes = type.toUint8Array({ id: 1, body: "hello", tags: ["avro"] })
 const message = type.fromUint8Array(bytes)
 
-const bytes = encode(schema, message)
-const decoded = decode(schema, bytes)
+const encoded = encode(schema, message)
+const decoded = decode(schema, encoded)
 ```
+
+Reuse the codec returned by `parse` when processing many values with the same schema. The standalone `encode` and `decode` helpers compile on each call. Full decodes require exactly one datum. For concatenated data, pass the absolute offset returned by `decodePartial` into the next call. A zero-byte datum such as `null` leaves the offset unchanged, so use the record count when available.
 
 ## Features
 
@@ -50,6 +52,8 @@ Decoding accepts `limits` in parse options. Defaults are 128 levels of nesting, 
 ## Schema validation
 
 `parse` rejects conflicting definitions of the same full name, duplicate record fields, and duplicate enum symbols. Define a named type once and use its name or alias for subsequent references, including recursive fields. A registry dependency cycle may supply an identical copy of a top-level schema in `definitions`.
+
+After collecting names and aliases from all definitions and the root, `parse` resolves every reference, including those in unused definitions. Forward references are allowed. Unknown names raise `AvroError` during compilation. A declared full name takes precedence over an alias with the same spelling.
 
 Unions must contain at least one branch and cannot directly contain another union. Each primitive, array, or map type can appear only once, regardless of logical annotations, item types, or value types. Named branches must have distinct full names after resolving namespaces and aliases. Arrays and maps may contain unions.
 

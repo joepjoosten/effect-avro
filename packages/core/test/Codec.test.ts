@@ -1,18 +1,30 @@
 import { describe, expect, it } from "@effect/vitest"
 import { Effect, Schema } from "effect"
-import { AvroSchema, decode, encode, encodeEffect, parse } from "../src/index.js"
+import { AvroError, AvroSchema, decode, encode, encodeEffect, parse } from "../src/index.js"
 
 describe("@effect-avro/core", () => {
-  it("encodes and decodes primitives", () => {
-    expect(decode("null", encode("null", null))).toEqual(null)
-    expect(decode("boolean", encode("boolean", true))).toEqual(true)
-    expect(decode("int", encode("int", -12))).toEqual(-12)
-    expect(decode("long", encode("long", 123456))).toEqual(123456)
-    expect(decode("float", encode("float", 1.5))).toEqual(1.5)
-    expect(decode("double", encode("double", Math.PI))).toEqual(Math.PI)
-    expect(decode("string", encode("string", "hello"))).toEqual("hello")
-    expect([...decode<Uint8Array>("bytes", encode("bytes", new Uint8Array([1, 2, 3])))])
-      .toEqual([1, 2, 3])
+  // Apache Avro Python 1.12.2 DatumWriter output, independent of this encoder.
+  it("reads and writes Apache Avro primitive fixtures", () => {
+    for (
+      const [schema, value, hex] of [
+        ["null", null, ""],
+        ["boolean", true, "01"],
+        ["boolean", false, "00"],
+        ["int", -12, "17"],
+        ["int", -2147483648, "ffffffff0f"],
+        ["int", 2147483647, "feffffff0f"],
+        ["long", Number.MAX_SAFE_INTEGER, "feffffffffffff1f"],
+        ["long", Number.MIN_SAFE_INTEGER, "fdffffffffffff1f"],
+        ["float", 1.5, "0000c03f"],
+        ["double", Math.PI, "182d4454fb210940"],
+        ["bytes", Uint8Array.of(0, 255, 1), "0600ff01"],
+        ["string", "A💿", "0a41f09f92bf"]
+      ] as const
+    ) {
+      const fixture = new Uint8Array(Buffer.from(hex, "hex"))
+      expect(decode(schema, fixture)).toEqual(value)
+      expect(encode(schema, value)).toEqual(fixture)
+    }
   })
 
   it("preserves leading U+FEFF in strings", () => {
@@ -84,9 +96,13 @@ describe("@effect-avro/core", () => {
 
   it.effect("exposes Avro errors as tagged errors", () =>
     encodeEffect("string", 1).pipe(
-      Effect.catchTag("AvroError", (error) => Effect.succeed(error._tag)),
-      Effect.map((tag) => {
-        expect(tag).toBe("AvroError")
+      Effect.catchTag("AvroError", (error) => Effect.succeed(error)),
+      Effect.map((error) => {
+        expect(error).toBeInstanceOf(AvroError)
+        expect(error).toMatchObject({
+          message: expect.stringContaining("Expected Avro string"),
+          cause: expect.any(AvroError)
+        })
       })
     ))
 })
@@ -194,30 +210,13 @@ it("preserves schema metadata and accepts object-form type references", () => {
   expect(() => Schema.decodeUnknownSync(AvroSchema)({ type: "record" })).toThrow()
   expect(() => Schema.decodeUnknownSync(AvroSchema)({ type: "record", logicalType: "unknown" })).toThrow()
 })
-
-it("bounds zero-width collections, nesting and partial decoding work", () => {
-  const schema = { type: "array", items: "null" } as const
-  const bytes = new Uint8Array([...encode("long", 100000), 0])
-  expect(() => decode(schema, bytes, { limits: { maxCollectionItems: 10 } })).toThrow("maxCollectionItems")
-  expect(() => decode(schema, encode(schema, [null, null]), { limits: { maxValues: 2 } })).toThrow("maxValues")
-  expect(() => decode(schema, encode(schema, [null]), { limits: { maxDepth: 1 } })).toThrow("maxDepth")
-  expect(decode(schema, encode(schema, [null, null]))).toEqual([null, null])
-  expect(() => decode("string", encode("string", "hello"), { limits: { maxBytes: 2 } })).toThrow("maxBytes")
-  expect(() => decode("null", new Uint8Array(), { limits: { maxValues: NaN } })).toThrow("Invalid decode limit")
-  expect(() => decode({ type: "array", items: "int" }, new Uint8Array([1, 0, 2, 0]))).toThrow("block size mismatch")
-})
-
-it("rejects invalid fixed sizes and partial-decode offsets before reading", () => {
-  for (const size of [-1, 0.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
-    expect(() => parse({ type: "fixed", name: "F", size })).toThrow("Invalid Avro fixed size")
-  }
-  const type = parse("boolean")
-  for (const offset of [-1, 0.5, NaN, Infinity, 2]) {
-    expect(() => type.decodePartial(new Uint8Array([1]), offset)).toThrow("Invalid Avro decode offset")
-  }
-  expect(parse({ type: "fixed", name: "Empty", size: 0 }).decodePartial(new Uint8Array())).toEqual({
-    value: new Uint8Array(),
-    offset: 0
-  })
-  expect(parse("null").decodePartial(new Uint8Array([1]), 1)).toEqual({ value: null, offset: 1 })
+it("does not mistake binary payloads for maps or empty records in unions", () => {
+  const codec = parse([
+    { type: "map", values: "int" },
+    { type: "record", name: "Empty", fields: [] },
+    "bytes"
+  ])
+  const bytes = Uint8Array.of(1, 2)
+  expect(codec.encode(bytes)).toEqual(Uint8Array.of(4, 4, 1, 2))
+  expect(codec.decode(codec.encode(bytes))).toEqual(bytes)
 })

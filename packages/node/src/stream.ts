@@ -3,14 +3,14 @@ import { Buffer } from "node:buffer"
 import type { ContainerEncodeOptions, ContainerFile } from "./index.js"
 import {
   avroContainerError,
-  codecMetadataKey,
   countCollectionItems,
   decodeBlock,
   magic,
   makeContainerWriter,
-  parseCodec,
-  parseSchema,
-  schemaMetadataKey,
+  metadataBlockEnd,
+  metadataText,
+  parseMetadata,
+  setOwn,
   syncMarkerSize
 } from "./internal/container.js"
 
@@ -38,22 +38,17 @@ export async function* decodeContainerEvents<A = unknown>(
       if (count === 0) break
       const actualCount = Math.abs(count)
       countMetadata(actualCount)
-      const size = count < 0 ? await reader.readLong() : undefined
-      if (size !== undefined && (size < 0 || size > budget.limits.maxBytes)) {
-        throw avroContainerError("Invalid metadata block size")
-      }
-      const end = size === undefined ? undefined : reader.position + size
+      const end = count < 0
+        ? metadataBlockEnd(await reader.readLong(), reader.position, budget.limits.maxBytes)
+        : undefined
       for (let i = 0; i < actualCount; i++) {
-        const key = (await reader.readBytes()).toString("utf8")
+        const key = metadataText(await reader.readBytes())
         const value = await reader.readBytes()
-        Object.defineProperty(metadata, key, { value, enumerable: true, writable: true, configurable: true })
+        setOwn(metadata, key, value)
       }
       if (end !== undefined && reader.position !== end) throw avroContainerError("Metadata block size mismatch")
     }
-    const schemaText = metadata[schemaMetadataKey]?.toString("utf8")
-    if (schemaText === undefined) throw avroContainerError("Avro object container is missing avro.schema metadata")
-    const schema = parseSchema(schemaText)
-    const codec = parseCodec(metadata[codecMetadataKey]?.toString("utf8") ?? "null")
+    const { schema, codec } = parseMetadata(metadata)
     const syncMarker = await reader.readFixed(syncMarkerSize)
     const type = Avro.parse<A>(schema, options)
     yield { _tag: "Header", header: { schema, codec, metadata, syncMarker } }
@@ -85,6 +80,7 @@ export async function* decodeContainerEvents<A = unknown>(
   }
 }
 
+/** Yield records in file order. Closing the generator also closes the upstream iterator. */
 export async function* decodeContainerRecords<A = unknown>(
   input: AsyncIterable<Buffer | Uint8Array>,
   options?: Avro.ParseOptions,

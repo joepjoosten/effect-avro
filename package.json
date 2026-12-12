@@ -16,7 +16,9 @@
     "coverage": "vitest --coverage",
     "changeset": "changeset",
     "changeset-version": "changeset version && pnpm install --lockfile-only",
-    "changeset-publish": "pnpm build && changeset publish"
+    "changeset-publish": "pnpm build && changeset publish",
+    "bench": "pnpm build && node benchmarks/codec.js",
+    "test:kafka": "pnpm build && node integration/kafka.js"
   },
   "devDependencies": {
     "@changesets/cli": "^3.0.3",
@@ -25,6 +27,7 @@
     "@types/node": "^26.6.6",
     "dprint": "^0.64.3",
     "effect": "4.2.1",
+    "kafkajs": "2.2.4",
     "oxlint": "^1.93.0",
     "typescript": "^7.0.2",
     "vitest": "5.1.0"

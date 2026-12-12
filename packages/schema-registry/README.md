@@ -49,3 +49,9 @@ const program = Effect.gen(function*() {
 - In-memory schema id and subject/schema caches.
 - Lower-level `makeClient`, `encodeWithRegistry`, and `decodeWithRegistry` helpers for custom adapters.
 - Schema-backed `SchemaRegistryError`, `SchemaRegistryHttpError`, and `InvalidRegistryFrame` tagged errors.
+
+## Reusing a client
+
+Each client caches schema IDs, subject lookups and exact versions. Latest-version requests always reach the registry. With default parse options the client can also reuse the compiled codec for the registered schema object, including its resolved references. Explicit parse options bypass this optimization so limits and definitions stay local to the operation. Set `cache: false` to disable both lookup and codec caching.
+
+A frame identifies the writer schema. Decoding returns its value without applying a separate reader schema or migrating historical fields. The generic result type is supplied by the caller. Validate the value against a domain schema before relying on application-specific constraints.

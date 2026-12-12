@@ -4,13 +4,15 @@ import { Effect, Layer } from "effect"
 import {
   avroDeserializer,
   avroSerializer,
+  decodeKey,
   decodeMessageKey,
   decodeMessageValue,
   decodeValue,
   KafkaAvro,
-  type KafkaAvroError,
+  KafkaAvroError,
+  makeKafkaAvro,
   registryDeserializer,
-  registryValueSerializer,
+  serializeRegistryKey,
   serializeRegistryValue
 } from "../src/index.js"
 
@@ -28,54 +30,35 @@ describe("@effect-avro/kafka", () => {
     expect(deserialize(serialize({ id: 1 }))).toEqual({ id: 1 })
   })
 
-  it.effect("serializes and deserializes registry framed values", () =>
+  it.effect("fails before registry access for missing payloads or subject information", () =>
     Effect.gen(function*() {
-      const requests: Array<{ readonly method: string; readonly path: string }> = []
-      const client = makeClient({
+      const kafka = makeKafkaAvro(makeClient({
         endpoint: "http://registry.test",
-        fetch: async (input, init) => {
-          const url = new URL(String(input))
-          requests.push({ method: init?.method ?? "GET", path: url.pathname })
-          if (url.pathname === "/subjects/events-value/versions") {
-            return json({ id: 3, subject: "events-value", version: 1 })
-          }
-          if (url.pathname === "/schemas/ids/3") {
-            return json({ schema: JSON.stringify(schema) })
-          }
-          return new Response("not found", { status: 404 })
+        fetch: async () => {
+          throw new Error("unexpected registry request")
         }
+      }))
+      const message = { topic: "events", partition: 0, offset: 0, value: null }
+      for (const location of ["key", "value"] as const) {
+        const error = yield* Effect.flip(kafka.decodeMessagePayload(message, location))
+        expect(error).toBeInstanceOf(KafkaAvroError)
+        expect(error).toMatchObject({
+          message: `Kafka message ${location} is empty`,
+          topic: "events",
+          partition: 0,
+          offset: 0,
+          location
+        })
+        expect(error.cause).toBeUndefined()
+      }
+      const error = yield* Effect.flip(kafka.registrySerializer({ schema })({ id: 1 }))
+      expect(error).toMatchObject({
+        _tag: "KafkaAvroError",
+        message: "Kafka registry serializer requires either subject or topic"
       })
-      const serialize = registryValueSerializer(client, { topic: "events", schema })
-      const payload = yield* serialize({ id: 2 })
-      const decoded = yield* decodeMessageValue(client, {
-        topic: "events",
-        partition: 0,
-        offset: "1",
-        value: payload
-      })
-
-      expect(decoded).toEqual({ id: 2 })
-      expect(requests).toEqual([
-        { method: "POST", path: "/subjects/events-value/versions" }
-      ])
     }))
 
-  it.effect("exposes Kafka errors as tagged errors", () => {
-    const client = makeClient({
-      endpoint: "http://registry.test",
-      fetch: async () => new Response("not found", { status: 404 })
-    })
-
-    return decodeMessageValue(client, { topic: "events", value: null }).pipe(
-      Effect.catchTag("KafkaAvroError", (error: KafkaAvroError) => Effect.succeed(error.location)),
-      Effect.catch(() => Effect.succeed(undefined)),
-      Effect.map((location) => {
-        expect(location).toBe("value")
-      })
-    )
-  })
-
-  it.effect("composes KafkaAvro with SchemaRegistry layers", () => {
+  it.effect("uses the supplied registry for distinct key and value subjects", () => {
     const requests: Array<{ readonly method: string; readonly path: string }> = []
     const fetch = async (input: string | URL, init?: RequestInit) => {
       const url = new URL(String(input))
@@ -83,8 +66,8 @@ describe("@effect-avro/kafka", () => {
       if (url.pathname === "/subjects/events-value/versions") {
         return json({ id: 5, subject: "events-value", version: 1 })
       }
-      if (url.pathname === "/schemas/ids/5") {
-        return json({ schema: JSON.stringify(schema) })
+      if (url.pathname === "/subjects/events-key/versions") {
+        return json({ id: 4, subject: "events-key", version: 1 })
       }
       return new Response("not found", { status: 404 })
     }
@@ -94,16 +77,14 @@ describe("@effect-avro/kafka", () => {
     )
 
     return Effect.gen(function*() {
-      const payload = yield* serializeRegistryValue({ topic: "events", schema }, { id: 4 })
-      const decoded = yield* decodeValue({
-        topic: "events",
-        partition: 0,
-        offset: "2",
-        value: payload
-      })
-
-      expect(decoded).toEqual({ id: 4 })
+      const topic = "events"
+      const key = yield* serializeRegistryKey({ topic, schema: "string" }, "event-4")
+      const value = yield* serializeRegistryValue({ topic, schema }, { id: 4 })
+      const message = { topic, key, value }
+      expect(yield* decodeKey<string>(message)).toBe("event-4")
+      expect(yield* decodeValue<{ id: number }>(message)).toEqual({ id: 4 })
       expect(requests).toEqual([
+        { method: "POST", path: "/subjects/events-key/versions" },
         { method: "POST", path: "/subjects/events-value/versions" }
       ])
     }).pipe(Effect.provide(layer))
@@ -133,10 +114,12 @@ it.effect("attaches message context while preserving the underlying decode error
     ]
     for (const entry of cases) {
       const client = makeClient({ endpoint: "http://test", fetch: async () => entry.response })
-      const error = yield* decodeMessageValue(client, { topic: "t", partition: 2, offset: "3", value: entry.payload })
-        .pipe(
-          Effect.catchTag("KafkaAvroError", (error) => Effect.succeed(error))
-        )
+      const error = yield* Effect.flip(decodeMessageValue(client, {
+        topic: "t",
+        partition: 2,
+        offset: "3",
+        value: entry.payload
+      }))
       expect(error).toMatchObject({
         _tag: "KafkaAvroError",
         topic: "t",

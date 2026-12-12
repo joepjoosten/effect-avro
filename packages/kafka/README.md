@@ -10,7 +10,7 @@ This package is Kafka-client agnostic. It returns functions that work with messa
 pnpm add @effect-avro/kafka @effect-avro/core @effect-avro/schema-registry effect
 ```
 
-## Usage
+## Registry-backed messages
 
 ```ts
 import { decodeValue, KafkaAvro, serializeRegistryValue } from "@effect-avro/kafka"
@@ -30,7 +30,7 @@ const KafkaAvroLive = KafkaAvro.layer.pipe(
 const program = Effect.gen(function*() {
   const value = yield* serializeRegistryValue({ topic: "events", schema }, { id: 1 })
 
-  return yield* decodeValue({
+  return yield* decodeValue<{ id: number }>({
     topic: "events",
     value
   })
@@ -39,16 +39,34 @@ const program = Effect.gen(function*() {
 )
 ```
 
-## Features
+The example registers the schema under `events-value` and decodes the resulting bytes by the schema ID in the Confluent frame. In a producer, pass those bytes to your Kafka client. In a consumer, pass the received message and its topic to `decodeValue`. Use `serializeRegistryKey` and `decodeKey` for keys. The default key subject is `events-key`. An explicit `subject` overrides the naming strategy.
 
-- Effect service and layer API via `KafkaAvro`.
-- Effect Schema values for Kafka messages and serializer options.
-- Plain Avro serializers/deserializers for raw Kafka payloads.
-- Confluent Schema Registry backed key/value serializers.
-- Confluent frame deserialization by embedded schema id.
-- Topic, record, and topic-record subject naming strategies.
-- Contextual decode errors that include topic, partition, offset, and key/value location.
-- Lower-level helpers stay Kafka-client agnostic and accept a `SchemaRegistryClient` directly.
-- Schema-backed `KafkaAvroError` tagged errors for `Effect.catchTag`.
+`KafkaAvro.layer` requires `SchemaRegistry`. If you already have a registry client, `makeKafkaAvro(client)` binds the same operations without requiring a layer.
 
-Message-level decode helpers wrap registry and Avro failures in `KafkaAvroError`, with message coordinates and the original tagged error in `cause`. Direct registry deserializers retain their original error types.
+```ts
+import { makeKafkaAvro } from "@effect-avro/kafka"
+import { makeClient } from "@effect-avro/schema-registry"
+
+const kafka = makeKafkaAvro(makeClient({ endpoint: "http://localhost:8081" }))
+const serialize = kafka.registryKeySerializer<string>({ topic: "events", schema: "string" })
+const encodedKey = serialize("event-1") // Effect producing Uint8Array
+```
+
+## Raw Avro
+
+For topics carrying unframed data, use the same writer schema on both sides. These functions run synchronously and throw on failure.
+
+```ts
+import { avroDeserializer, avroSerializer } from "@effect-avro/kafka"
+
+const bytes = avroSerializer<string>("string")("event-1")
+const key = avroDeserializer<string>("string")(bytes)
+```
+
+## Errors and limits
+
+- Message decoders fail with `KafkaAvroError` for absent or null payloads. Handle tombstones before calling `decodeValue` if null means deletion. Errors include the topic, key or value location, and available partition and offset. Registry and Avro failures are retained in `cause`.
+- Use `deserializeRegistry` or `registryDeserializer(client)` on framed bytes to handle registry and Avro errors directly.
+- Pass parse limits as the second argument to `decodeValue(message, { limits: { maxBytes: 1024 } })`. Serializers accept the same settings under `parseOptions`. Configure broker and client message size limits separately.
+- Decoding defaults to `unknown`. A generic type argument describes the expected result to TypeScript. Validate untrusted data against your application schema when you need runtime guarantees.
+- Your Kafka client manages connections, delivery, retries and offset commits.
